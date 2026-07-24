@@ -34,32 +34,37 @@ Mandatory, because triggering is done by hooks, not by the agent's memory. The e
 
 Restrained, because once triggered, how much to do is left to judgment. The scout returns in seconds when context is already sufficient; the checker can PASS in one shot; chit-chat and trivial lookups take a zero-overhead exemption path.
 
-One model policy runs through it all: **judgment-dense nodes always get the strongest model at hand.** The aggregator (`moa-aggregator`) and the final checker (`qa-checker`) are pinned via `model: inherit` + `effort: max` to the strongest tier available in the main session — judgment never degrades, and it upgrades automatically as models improve. The three proposers are deliberately mixed across model tiers and solving angles (Sonnet ×2 + Opus ×1 by default, with a paper-faithful all-top-tier variant available), so candidate diversity comes from construction, not luck.
+One model policy runs through it all: **judgment-dense nodes always get the strongest model at hand.** The aggregator (`moa-aggregator`) and the final checker (`qa-checker`) are pinned via `model: inherit` + `effort: max` to the strongest tier available in the main session — judgment never degrades, and it upgrades automatically as models improve. The three proposers are deliberately mixed across model tiers and solving angles (default A/A/B lineup: Sonnet·max ×1 + Opus·xhigh ×2 — two solve straight, one goes contrarian; a paper-faithful all-top-tier variant is one switch away), so candidate diversity comes from construction, not luck.
 
-The gates don't trust the model's memory. They do trust its judgment.
+The gates don't trust the model's memory. They do trust its judgment. Since v1.7 there is one more clause: **the gates don't trust that a model will finish, either.** Real-incident forensics showed that a deep-thinking-tier model can fall into runaway thinking on heavy task packages — burning the entire output window on reasoning without emitting a single line of prose. The fix is engineering, not hope: background dispatch (one hung worker no longer freezes the whole turn), a watchdog timer (hangs get discovered on schedule, not when the user notices), and tail hedging (a straggler triggers a substitute; first to finish wins) — the hedged-request discipline from Google's *The Tail at Scale*.
 
 ## How it runs (overview)
 
 Four phases per task.
 
-**Entry.** `research-gate.sh` injects the process rule when a message is submitted; the main agent delegates to the scout, `research-scout`, which works in an isolated context: fill public-information gaps, flag inputs only the user can supply, and judge whether the task warrants MoA. It prices attention explicitly — interrupting the user once costs roughly 30K tokens' worth of attention (a token is the unit models use to measure text) — so gaps it can reasonably assume are filled and logged for the user's veto; only unavoidable questions go back.
+**Entry.** `research-gate.sh` injects the process rule when a message is submitted; the main agent delegates to the scout, `research-scout`, which works in an isolated context and covers four classes of information — the web, local files, long-term memory, and what only the user can supply — plus a routing verdict on whether the task warrants MoA. It prices attention explicitly — interrupting the user once costs roughly 30K tokens' worth of attention (a token is the unit models use to measure text) — so gaps it can reasonably assume are filled and logged for the user's veto; only unavoidable questions go back.
 
-**Execution — escalating to a competition when it matters.** Ordinary tasks run straight off the recon brief. High-stakes text deliverables enter MoA: three proposers draft complete candidates in parallel — two solve the task straight, one takes a deliberately contrarian line. A local similarity check catches look-alike drafts before they waste the competition; then the aggregator compares dimension by dimension and rewrites — not stitching, not voting — into a final draft meant to beat every individual candidate. This is Self-MoA ([arXiv:2502.00674](https://arxiv.org/abs/2502.00674), TMLR) engineered into a workflow.
+For complex tasks the entry escalates into a **Grill loop** (PRD §15, borrowing the philosophy of Matt Pocock's grill-me): the scout grades task complexity and emits a tiered questioning plan; the main agent then interviews the user wave by wave — one question at a time, each carrying a recommended answer to veto rather than a blank to fill, ordered by dependency, stopping the moment the task is clear enough. Simple tasks are exempt from the grilling; the baseline recon never is — *always trigger first, then judge the exemption.*
+
+**Execution — escalating to a competition when it matters.** Ordinary tasks run straight off the recon brief. High-stakes text deliverables enter MoA: three proposers draft complete candidates in parallel in the background — two solve the task straight, one takes a deliberately contrarian line. A local similarity check catches look-alike drafts before they waste the competition; then the aggregator compares dimension by dimension and rewrites — not stitching, not voting — into a final draft meant to beat every individual candidate. This is Self-MoA ([arXiv:2502.00674](https://arxiv.org/abs/2502.00674), TMLR) engineered into a workflow.
+
+Since v1.8 the fan-out phase runs as a **deterministic Workflow script** (`moa-fanout.workflow.js`, embedded in PRD §14.X): the parallel dispatch, collection ladder, hedge substitution, and similarity check are all code — no steps to skip. Orchestration moves from "the model faithfully following prose" to deterministic control flow; the main session arms a watchdog in the same turn, so a hung proposer is discovered on schedule, stopped, and substituted — and in the worst case the run degrades gracefully to the candidates that did arrive, declared honestly at delivery. (The script's first real production run has its own review slot in the PRD §9-7 observation window — claims aligned with measurements, applied to itself too.)
 
 **Exit.** The checker, `qa-checker`, re-reads the original request and evaluates compliance, factuality, and completeness, with a machine-readable verdict on its first line: `PASS`, `PASS WITH FIXES`, or `FAIL`. Failures enter a check-fix-recheck loop, at most three rounds. If the deliverable came from MoA, must-fix items go back to the aggregator through a continued chat — revise the draft, don't rerun the contest.
 
-**Audit.** `subagent-telemetry.sh` / `.py` write every subagent's real verdict into `gate-events.jsonl`, an append-only event log. A session that claims a QA pass without a matching checker verdict is exposed by cross-checking. The gates themselves are gated.
+**Audit.** `subagent-telemetry.sh` / `.py` write every subagent's real verdict into `gate-events.jsonl`, an append-only event log. A session that claims a QA pass without a matching checker verdict is exposed by cross-checking. The gates themselves are gated. Since v1.6 the cross-check no longer depends on anyone remembering: `reconcile.py` (shipped in this repo) turns the analysis recipe into one command — bare-release list, entry-side suspected skips, current health baseline, extension-module observation windows — run weekly by a persistent scheduled task that only notifies when a new violation appears. On its first day in production it caught real violations. **A gate that catches its own misses is not embarrassing; it is the point.**
 
-A living-docs gate, `prd-sync-gate.sh`, keeps the spec honest: change a mechanism file and the PRD (product requirements document) and Changelog must follow. The PRD, `dual-gate-replication-prd.md` v1.3 (2026-07-04), is self-contained — idempotent (safe to run twice) install, executable verification, 11 ADRs (architecture decision records), and a degradation matrix for non-Claude-Code harnesses (§11) in one document. Hand it to any agent and it can replicate a running instance.
+A living-docs gate, `prd-sync-gate.sh`, keeps the spec honest: change a mechanism file and the PRD (product requirements document) and Changelog must follow. The PRD, `dual-gate-replication-prd.md` v1.8 (2026-07-24), is self-contained — idempotent (safe to run twice) install, executable verification, a full trail of ADRs (architecture decision records, including forensics and decision records of every real incident), and a degradation matrix for non-Claude-Code harnesses (§11) in one document. Hand it to any agent and it can replicate a running instance.
 
 ```
 user message
   │
   ▼ UserPromptSubmit hook ─▶ research-gate.sh: inject the recon-first rule (100%)
   ▼
-main agent ──delegates──▶ research-scout (isolated context; fast-path exit or gap list)
-  │
-  ▼ execute the task… (high-stakes text → MoA: proposers ×3 → similarity check → aggregator)
+main agent ──delegates──▶ research-scout (isolated context; fast-path exit / gap list / tiered question plan)
+  │                        └─ complex task → Grill loop: wave-by-wave questioning, stop when clear
+  ▼ execute the task… (high-stakes text → MoA: Workflow-orchestrated proposers ×3 in background
+  │                    + watchdog/hedging → similarity check → aggregator)
   │            (every subagent stop fires SubagentStop)
   │                └─▶ subagent-telemetry: record real verdicts → gate-events.jsonl
   ▼
@@ -78,15 +83,16 @@ main agent tries to end the turn
 
 | Component | Kind | What it does |
 |---|---|---|
-| research-scout | subagent (the scout) | Pre-work recon: fills public-info gaps, flags user-only inputs, returns a research brief |
+| research-scout | subagent (the scout) | Pre-work recon across four info classes (web / local / memory / user-only); returns a research brief + tiered Grill question plan + MoA routing verdict |
 | qa-checker | subagent (the checker) | Pre-delivery final check across compliance / factuality / completeness; emits `QA VERDICT` |
 | research-gate.sh | UserPromptSubmit hook | Injects the "recon before execution" rule on every user message |
 | qa-gate.sh | Stop hook | Blocks turn-end unless a `[QA-PASS]`/`[QA-EXEMPT]` statement is present |
 | subagent-telemetry.sh / .py | SubagentStop hook | Records real subagent verdicts to telemetry, catching "claimed but never checked" |
 | prd-sync-gate.sh | Stop hook | Living-doc gate: blocks the turn if mechanism files are newer than the PRD |
 | gate-events.jsonl | data file | Append-only telemetry log for retrospectives and cross-checking |
+| reconcile.py | offline audit script | The §9 analysis recipe as code: bare-release list / FAIL-rush alerts / entry-side suspected skips / health baseline / observation windows. Shipped in this repo; run it weekly |
 
-The MoA extension (PRD §14) adds three agent definitions — `moa-proposer-a`, `moa-proposer-b`, `moa-aggregator` — plus an orchestration manual, a similarity-check script, and regression cases.
+The MoA extension (PRD §14) adds five agent definitions — `moa-proposer-a` (Sonnet·max), `moa-proposer-a-opus` and `moa-proposer-b-opus` (Opus·xhigh; the default A/A/B lineup), `moa-proposer-b` (reserve tier), `moa-aggregator` — plus an orchestration manual (SKILL.md), the deterministic Workflow script (`moa-fanout.workflow.js`), a similarity-check script, and regression cases. The Grill loop (PRD §15) is an entry-side extension with zero new files — it upgrades the scout and the entry injection rule in place.
 
 ## Quick start
 
@@ -116,15 +122,25 @@ PRD §8 ships four executable checks; a replication must run them:
 - **V3** end-to-end: one minimal real check; verdict, telemetry, and release must agree.
 - **V4** living-doc gate: touch a mechanism file to confirm the block, touch the PRD to confirm release.
 
-## Production numbers
+## Production numbers (including one self-correction)
 
-Four weeks of production use, 2026-06-06 to 2026-07-02: 829 events in `gate-events.jsonl`.
+The early four-week dataset (2026-06-06 to 07-02, 829 events) used to be this project's main evidence: 50% of 112 final checks produced substantive-change signals, 39 delivery sessions with zero bare releases, 30% of recon delegations catching input gaps, about two thirds of turns exempted at zero cost.
 
-- Of 112 real final checks, 50% produced a substantive-change signal: 47% `PASS WITH FIXES`, 2.7% `FAIL`. The exit gate is not a ritual.
-- 39 delivery sessions, zero bare releases — no session claimed a QA pass without a matching real verdict in telemetry.
-- A real `FAIL` converged through the check-fix-recheck loop in two rounds.
-- 30% of entry recon delegations caught an input gap before execution.
-- About two thirds of turns took the zero-overhead exemption path — enforcement never became a fixed cost.
+**Then the mechanism's own audit called it out.** After an environment migration in mid-July 2026, a multi-agent deep audit (PRD v1.6) found that the raw telemetry behind those four weeks had not survived the migration — the numbers were no longer reproducible or independently verifiable on the new machine. Worse: within the first three days of the new telemetry line, reconciliation caught real bare-release cases, directly contradicting the historical "zero bare releases" claim.
+
+The resolution is written into PRD §12 as a data-provenance note: the old numbers are demoted to "historical reference from the pre-migration environment, no longer evidence of current state"; the new telemetry line rebuilds the baseline from zero, with `reconcile.py` reconciling weekly. **For a mechanism whose pitch is "the gates themselves are gated," the most convincing evidence is not perfect numbers — it is that it actually caught its own problem and kept the record in plain sight.** Steady-state readings on the new line (as of 2026-07-24): exemption share ~71% (the restraint layer on target), block share down to ~5%, and a check-revision signal rate of ~39% (vs. ~50% historically — the new line is still accumulating samples).
+
+## Evolution: v1.3 → v1.8 (July 2026)
+
+Five iterations in the two weeks after open-sourcing, each driven by a real production event (full decision trail in the PRD Changelog):
+
+- **v1.4 · The Grill loop** — the entry upgraded from a one-shot gap list to complexity-tiered, multi-wave questioning: always trigger first, then judge the exemption; questioning depth scales with the task.
+- **v1.5 · Thinking-depth tiers** — judgment nodes pinned to max; generation nodes split into per-tier definition files (the harness cannot override thinking depth at spawn time — an engineering constraint that forced the design).
+- **v1.6 · The multi-agent deep audit** — MoA auditing MoA itself: nine optimizations adjudicated (eight executed, one deferred pending data), including reconciliation-as-code (`reconcile.py`), claims aligned with measurements, and honest provenance for historical data.
+- **v1.7 · The stability overhaul** — driven by a real 13-hour task freeze (runaway proposer thinking × foreground blocking): background dispatch + watchdog + tail hedging + a retry/hedge split, with an effect-first degradation ladder.
+- **v1.8 · Deterministic orchestration** — the fan-out phase handed to a Workflow script (code-enforced, skip-proof, resumable); weekly reconciliation wired to a persistent scheduled task; telemetry conclusions fed back into long-term memory.
+
+The common theme: **every layer of "this should happen" got replaced by "this must happen."**
 
 ## How it differs
 
